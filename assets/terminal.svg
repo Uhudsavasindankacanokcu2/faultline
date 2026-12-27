@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390">
+  <rect width="880" height="390" rx="14" fill="#111110"/>
+  <rect x="1" y="1" width="878" height="388" rx="13" fill="none" stroke="#282725" stroke-width="2"/>
+  <rect width="880" height="38" rx="14" fill="#181816"/>
+  <circle cx="24" cy="19" r="6" fill="#ef4444"/>
+  <circle cx="44" cy="19" r="6" fill="#f59e0b"/>
+  <circle cx="64" cy="19" r="6" fill="#10b981"/>
+  <text x="440" y="24" text-anchor="middle" fill="#8a8880" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">faultline - trace, diff, systemd journal &amp; har correlation</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13.2">
+    <text x="26" y="70" fill="#f97316">$ faultline bench</text>
+    <text x="26" y="96" fill="#eceae4">faultline bench (20000 lines):</text>
+    <text x="26" y="120" fill="#c9c6be">  trace: 37.4 ms (534,550 lines/sec, 3 templates, 99.98% compressed, first_domino=pg-primary)</text>
+    <text x="26" y="144" fill="#c9c6be">  diff:  65.7 ms (2 new templates in fail, 1 shared)</text>
+
+    <text x="26" y="184" fill="#f97316">$ journalctl -o export -u postgres.service -u api.service | faultline trace - --redact</text>
+    <text x="26" y="208" fill="#ef4444">  [FIRST_DOMINO]  L1  FATAL  postgres.service  remaining connection slots are reserved</text>
+    <text x="26" y="230" fill="#8a8880">  [CASCADE_NOISE] L2  ERROR  api.service       498x retrying upstream database failed (collapsed)</text>
+
+    <text x="26" y="270" fill="#f97316">$ faultline har capture.har --console devtools-console.json --redact</text>
+    <text x="26" y="294" fill="#ef4444">  [CRITICAL] HAR-FAIL          #0 POST https://api.example.com/v1/checkout (status=502, 120ms)</text>
+    <text x="26" y="316" fill="#f97316">  [CRITICAL] HAR-CONSOLE-CORR  #0 correlated browser console error (+160ms): Uncaught TypeError</text>
+    <text x="26" y="352" fill="#10b981">All 22/22 self-tests passed. Binary size: 650 KB (0 Cargo crates).</text>
+  </g>
+</svg>

@@ -1,6 +1,6 @@
 {
   "name": "faultline",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Drain-tree log template miner, pass-vs-fail log differ, OTLP/HAR analyzer, and first-domino crash localizer in Rust.",
   "logo": "assets/logo.svg"
 }

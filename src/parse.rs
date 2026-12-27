@@ -89,6 +89,13 @@ pub fn strip_ansi(s: &str) -> String {
 }
 
 pub fn parse_logs(input: &str) -> Vec<LogEvent> {
+    if looks_like_systemd_export(input.as_bytes()) {
+        if let Some(evs) = parse_systemd_export_bytes(input.as_bytes()) {
+            if !evs.is_empty() {
+                return evs;
+            }
+        }
+    }
     let mut events: Vec<LogEvent> = Vec::new();
     let mut goroutine_sig_counts: HashMap<String, usize> = HashMap::new();
     let mut pending_goroutine: Option<(usize, Vec<String>)> = None;
@@ -176,6 +183,176 @@ pub fn parse_logs(input: &str) -> Vec<LogEvent> {
     }
 
     events
+}
+
+/// Parse a raw byte stream, natively supporting binary length-prefixed systemd journal exports.
+pub fn parse_logs_bytes(bytes: &[u8]) -> Vec<LogEvent> {
+    if looks_like_systemd_export(bytes) {
+        if let Some(evs) = parse_systemd_export_bytes(bytes) {
+            if !evs.is_empty() {
+                return evs;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    parse_logs(&text)
+}
+
+fn looks_like_systemd_export(bytes: &[u8]) -> bool {
+    let head_len = bytes.len().min(4096);
+    let head = String::from_utf8_lossy(&bytes[..head_len]);
+    let has_ts = head.starts_with("__REALTIME_TIMESTAMP=")
+        || head.starts_with("__CURSOR=")
+        || head.contains("\n__REALTIME_TIMESTAMP=")
+        || head.contains("\n__CURSOR=");
+    let has_msg =
+        head.starts_with("MESSAGE=") || head.contains("\nMESSAGE=") || head.contains("\nMESSAGE\n");
+    has_ts && has_msg
+}
+
+fn systemd_priority_level(p: &str) -> LogLevel {
+    match p.trim() {
+        "0" | "1" | "2" => LogLevel::Fatal,
+        "3" => LogLevel::Error,
+        "4" => LogLevel::Warn,
+        "5" | "6" => LogLevel::Info,
+        "7" => LogLevel::Debug,
+        other => LogLevel::parse_opt(other).unwrap_or(LogLevel::Info),
+    }
+}
+
+/// Decode systemd Journal Export Format (`journalctl -o export`), including 64-bit LE binary fields.
+pub fn parse_systemd_export_bytes(bytes: &[u8]) -> Option<Vec<LogEvent>> {
+    let mut events = Vec::new();
+    let mut pos = 0usize;
+    let mut line_no = 1usize;
+
+    let mut fields: HashMap<String, String> = HashMap::new();
+    let mut entry_start_line = 1usize;
+
+    let flush =
+        |fields: &mut HashMap<String, String>, start_line: usize, events: &mut Vec<LogEvent>| {
+            if fields.is_empty() {
+                return;
+            }
+            let msg_raw = fields
+                .remove("MESSAGE")
+                .unwrap_or_else(|| "(empty journal message)".to_string());
+            let mut lines_iter = msg_raw.lines();
+            let first_msg = lines_iter.next().unwrap_or("").to_string();
+            let stack_lines: Vec<String> = lines_iter
+                .take(40)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let ts_ms = fields
+                .get("__REALTIME_TIMESTAMP")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(|usec| usec / 1000);
+
+            let level = fields
+                .get("PRIORITY")
+                .map(|p| systemd_priority_level(p))
+                .unwrap_or_else(|| infer_level_from_text(&first_msg));
+
+            let service = fields
+                .get("_SYSTEMD_UNIT")
+                .or_else(|| fields.get("SYSLOG_IDENTIFIER"))
+                .or_else(|| fields.get("_COMM"))
+                .cloned()
+                .unwrap_or_else(|| "systemd".to_string());
+
+            let trace_id = fields
+                .get("TRACE_ID")
+                .or_else(|| fields.get("CORRELATION_ID"))
+                .cloned();
+
+            let duration_ms = parse_duration_ms(&first_msg);
+            let raw = format!("{} [{}] {}", service, level.as_str(), first_msg);
+
+            events.push(LogEvent {
+                line_no: start_line,
+                ts_ms,
+                level,
+                service,
+                trace_id,
+                duration_ms,
+                message: first_msg,
+                stack_lines,
+                raw,
+            });
+            fields.clear();
+        };
+
+    while pos < bytes.len() {
+        let nl = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|o| pos + o)
+            .unwrap_or(bytes.len());
+        let line_bytes = &bytes[pos..nl];
+        let trimmed = if line_bytes.ends_with(b"\r") {
+            &line_bytes[..line_bytes.len() - 1]
+        } else {
+            line_bytes
+        };
+        let next_pos = if nl < bytes.len() {
+            nl + 1
+        } else {
+            bytes.len()
+        };
+
+        if trimmed.is_empty() {
+            flush(&mut fields, entry_start_line, &mut events);
+            pos = next_pos;
+            line_no += 1;
+            entry_start_line = line_no;
+            continue;
+        }
+
+        if fields.is_empty() {
+            entry_start_line = line_no;
+        }
+
+        if let Some(eq) = trimmed.iter().position(|&b| b == b'=') {
+            let key = String::from_utf8_lossy(&trimmed[..eq]).into_owned();
+            let val = String::from_utf8_lossy(&trimmed[eq + 1..]).into_owned();
+            fields.insert(key, val);
+            pos = next_pos;
+            line_no += 1;
+        } else if trimmed
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            // Binary length-prefixed journal field: KEY\n<u64 LE len><bytes>\n
+            let key = String::from_utf8_lossy(trimmed).into_owned();
+            if next_pos + 8 > bytes.len() {
+                return None;
+            }
+            let len_bytes: [u8; 8] = bytes[next_pos..next_pos + 8].try_into().ok()?;
+            let bin_len = u64::from_le_bytes(len_bytes) as usize;
+            let data_start = next_pos + 8;
+            let data_end = data_start.checked_add(bin_len)?;
+            if data_end > bytes.len() {
+                return None;
+            }
+            let val = String::from_utf8_lossy(&bytes[data_start..data_end]).into_owned();
+            let extra_nl = val.bytes().filter(|&b| b == b'\n').count();
+            fields.insert(key, val);
+            pos = data_end;
+            if pos < bytes.len() && bytes[pos] == b'\n' {
+                pos += 1;
+                line_no += 1;
+            }
+            line_no += 1 + extra_nl;
+        } else {
+            return None;
+        }
+    }
+
+    flush(&mut fields, entry_start_line, &mut events);
+    Some(events)
 }
 
 fn is_goroutine_body(line: &str) -> bool {
@@ -283,10 +460,21 @@ fn parse_json_line(line: &str, line_no: usize) -> Option<LogEvent> {
     let val = parse_json(json_part).ok()?;
     let JsonVal::Obj(_) = val else { return None };
 
-    let msg = first_str(&val, &["msg", "message", "error", "err", "event"])
-        .unwrap_or_else(|| json_part.to_string());
+    let msg = first_str(
+        &val,
+        &["msg", "message", "MESSAGE", "error", "err", "event"],
+    )
+    .or_else(|| decode_byte_array_field(val.get("MESSAGE")))
+    .unwrap_or_else(|| json_part.to_string());
     let lvl = first_str(&val, &["level", "severity", "lvl", "log.level"])
         .and_then(|s| LogLevel::parse_opt(&s))
+        .or_else(|| {
+            val.get("PRIORITY").and_then(|v| {
+                v.as_str()
+                    .map(systemd_priority_level)
+                    .or_else(|| v.as_i64().map(|n| systemd_priority_level(&n.to_string())))
+            })
+        })
         .or_else(|| {
             val.get("level")
                 .and_then(|v| v.as_i64())
@@ -299,11 +487,22 @@ fn parse_json_line(line: &str, line_no: usize) -> Option<LogEvent> {
         .or_else(|| val.get("time"))
         .or_else(|| val.get("timestamp"))
         .or_else(|| val.get("@timestamp"))
+        .or_else(|| val.get("__REALTIME_TIMESTAMP"))
         .and_then(parse_json_timestamp);
 
     let service = first_str(
         &val,
-        &["service", "svc", "component", "app", "logger", "container"],
+        &[
+            "service",
+            "svc",
+            "component",
+            "app",
+            "logger",
+            "container",
+            "_SYSTEMD_UNIT",
+            "SYSLOG_IDENTIFIER",
+            "_COMM",
+        ],
     )
     .or(prefix_svc)
     .unwrap_or_else(|| "default".to_string());
@@ -344,6 +543,19 @@ fn parse_json_line(line: &str, line_no: usize) -> Option<LogEvent> {
         stack_lines,
         raw: line.to_string(),
     })
+}
+
+fn decode_byte_array_field(v: Option<&JsonVal>) -> Option<String> {
+    let arr = v?.as_arr()?;
+    let mut bytes = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item.as_i64()?;
+        if !(0..=255).contains(&n) {
+            return None;
+        }
+        bytes.push(n as u8);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn first_str(val: &JsonVal, keys: &[&str]) -> Option<String> {

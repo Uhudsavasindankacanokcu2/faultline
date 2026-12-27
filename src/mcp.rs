@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Write};
 use crate::causal::{analyze_trace, format_trace_markdown};
 use crate::diff::{diff_logs, format_diff_markdown};
 use crate::drain::DrainTree;
-use crate::har::{analyze_har, format_har_markdown};
+use crate::har::{analyze_har_with_console, format_har_markdown};
 use crate::json::{escape_json, parse_json, JsonVal};
 use crate::parse::parse_logs;
 use crate::redact::scrub_secrets;
@@ -46,12 +46,12 @@ pub fn handle_mcp_request(line: &str) -> Option<String> {
 
     match method {
         "initialize" => Some(format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"faultline\",\"version\":\"1.0.0\"}}}}}}",
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"faultline\",\"version\":\"1.1.0\"}}}}}}",
             id_json
         )),
         "notifications/initialized" => None,
         "tools/list" => Some(format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"faultline_trace\",\"description\":\"Identify the first-domino root cause and collapse cascade noise from a log file, raw log text, or OTLP JSON trace.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"text\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}},\"redact\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"faultline_diff\",\"description\":\"Structurally diff a passing log against a failing log using Drain templates to isolate new errors, missing milestones, and latency regressions.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"pass_path\":{{\"type\":\"string\"}},\"fail_path\":{{\"type\":\"string\"}},\"redact\":{{\"type\":\"boolean\"}}}},\"required\":[\"pass_path\",\"fail_path\"]}}}},{{\"name\":\"faultline_har\",\"description\":\"Audit an offline HTTP Archive (.har) file for 4xx/5xx failures, CORS issues, N+1 bursts, tail latency, and secret headers.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"redact\":{{\"type\":\"boolean\"}}}},\"required\":[\"path\"]}}}},{{\"name\":\"faultline_templates\",\"description\":\"Mine Drain log templates from a log file to compress repetitive lines by 95%+.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"top\":{{\"type\":\"integer\"}},\"redact\":{{\"type\":\"boolean\"}}}},\"required\":[\"path\"]}}}}]}}}}",
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"faultline_trace\",\"description\":\"Identify the first-domino root cause and collapse cascade noise from a log file, raw log text, or OTLP JSON trace.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"text\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}},\"redact\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"faultline_diff\",\"description\":\"Structurally diff a passing log against a failing log using Drain templates to isolate new errors, missing milestones, and latency regressions.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"pass_path\":{{\"type\":\"string\"}},\"fail_path\":{{\"type\":\"string\"}},\"redact\":{{\"type\":\"boolean\"}}}},\"required\":[\"pass_path\",\"fail_path\"]}}}},{{\"name\":\"faultline_har\",\"description\":\"Audit an offline HTTP Archive (.har) file and optionally correlate Chrome DevTools console errors for 4xx/5xx failures, CORS issues, N+1 bursts, tail latency, and secret headers.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"console_path\":{{\"type\":\"string\"}},\"redact\":{{\"type\":\"boolean\"}}}},\"required\":[\"path\"]}}}},{{\"name\":\"faultline_templates\",\"description\":\"Mine Drain log templates from a log file to compress repetitive lines by 95%+.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\"}},\"top\":{{\"type\":\"integer\"}},\"redact\":{{\"type\":\"boolean\"}}}},\"required\":[\"path\"]}}}}]}}}}",
             id_json
         )),
         "tools/call" => {
@@ -126,7 +126,16 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<String, String> {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "faultline_har requires 'path'".to_string())?;
             let raw = fs::read_to_string(p).map_err(|e| format!("read {}: {}", p, e))?;
-            let rep = analyze_har(&raw, redact)?;
+            let console_raw = match args
+                .and_then(|a| a.get("console_path"))
+                .and_then(|v| v.as_str())
+            {
+                Some(cp) if !cp.is_empty() => {
+                    Some(fs::read_to_string(cp).map_err(|e| format!("read {}: {}", cp, e))?)
+                }
+                _ => None,
+            };
+            let rep = analyze_har_with_console(&raw, console_raw.as_deref(), redact)?;
             Ok(format_har_markdown(&rep))
         }
         "faultline_templates" => {

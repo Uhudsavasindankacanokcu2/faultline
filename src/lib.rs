@@ -13,6 +13,6 @@ mod tests {
     #[test]
     fn selftest_suite_passes() {
         let count = crate::selftest::run_selftest().expect("faultline selftest failed");
-        assert_eq!(count, 18);
+        assert_eq!(count, 22);
     }
 }

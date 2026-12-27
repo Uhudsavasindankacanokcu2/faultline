@@ -8,10 +8,12 @@ use faultline::causal::{
 };
 use faultline::diff::{diff_logs, format_diff_json, format_diff_markdown, format_diff_text};
 use faultline::drain::DrainTree;
-use faultline::har::{analyze_har, format_har_json, format_har_markdown, format_har_text};
+use faultline::har::{
+    analyze_har_with_console, format_har_json, format_har_markdown, format_har_text,
+};
 use faultline::json::escape_json;
 use faultline::mcp::serve_stdio;
-use faultline::parse::{parse_logs, LogLevel};
+use faultline::parse::{parse_logs, parse_logs_bytes, LogLevel};
 use faultline::redact::scrub_secrets;
 use faultline::selftest::{run_bench, run_selftest};
 
@@ -31,10 +33,10 @@ COMMANDS:
                         Structurally diff passing vs failing logs via shared Drain templates
   templates <FILE|-> [--top 30] [--redact] [--json]
                         Mine Drain log templates with occurrence counts and p50/p95 durations
-  har <CAPTURE.har> [--redact] [--format text|md|json]
-                        Audit offline .har HTTP captures for failures, CORS, N+1 bursts, latency, and secret headers
+  har <CAPTURE.har> [--console <CONSOLE.json|log>] [--redact] [--format text|md|json]
+                        Audit offline .har HTTP captures and correlate DevTools console exceptions
   mcp                   Run stdio JSON-RPC 2.0 MCP server
-  selftest              Run 18 built-in deterministic verification tests
+  selftest              Run 22 built-in deterministic verification tests
   bench                 Run 20,000-line multi-service log mining, causal trace, and diff benchmark
 
 FLAGS:
@@ -101,16 +103,21 @@ fn main() {
     process::exit(code);
 }
 
-fn read_input(path: &str) -> Result<String, String> {
+fn read_input_bytes(path: &str) -> Result<Vec<u8>, String> {
     if path == "-" {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         io::stdin()
-            .read_to_string(&mut buf)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("failed to read stdin: {}", e))?;
         Ok(buf)
     } else {
-        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {}", path, e))
+        fs::read(path).map_err(|e| format!("failed to read {}: {}", path, e))
     }
+}
+
+fn read_input(path: &str) -> Result<String, String> {
+    let bytes = read_input_bytes(path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn cmd_trace(args: &[String]) -> i32 {
@@ -261,15 +268,19 @@ fn cmd_templates(args: &[String]) -> i32 {
     }
 
     let path = file.unwrap_or_else(|| "-".to_string());
-    let raw = match read_input(&path) {
-        Ok(s) => s,
+    let raw_bytes = match read_input_bytes(&path) {
+        Ok(b) => b,
         Err(e) => {
             eprintln!("{}", e);
             return 1;
         }
     };
-    let clean = if redact { scrub_secrets(&raw).0 } else { raw };
-    let events = parse_logs(&clean);
+    let events = if redact {
+        let clean = scrub_secrets(&String::from_utf8_lossy(&raw_bytes)).0;
+        parse_logs(&clean)
+    } else {
+        parse_logs_bytes(&raw_bytes)
+    };
     let mut tree = DrainTree::new();
     tree.ingest_all(&events);
     let mut clusters = tree.clusters;
@@ -338,6 +349,7 @@ fn cmd_templates(args: &[String]) -> i32 {
 
 fn cmd_har(args: &[String]) -> i32 {
     let mut file: Option<String> = None;
+    let mut console_file: Option<String> = None;
     let mut redact = false;
     let mut format = "text".to_string();
 
@@ -347,6 +359,10 @@ fn cmd_har(args: &[String]) -> i32 {
             "--redact" => {
                 redact = true;
                 i += 1;
+            }
+            "--console" if i + 1 < args.len() => {
+                console_file = Some(args[i + 1].clone());
+                i += 2;
             }
             "--format" | "-f" if i + 1 < args.len() => {
                 format = args[i + 1].to_ascii_lowercase();
@@ -364,7 +380,9 @@ fn cmd_har(args: &[String]) -> i32 {
         }
     }
     let Some(path) = file else {
-        eprintln!("usage: faultline har <CAPTURE.har> [--redact] [--format text|md|json]");
+        eprintln!(
+            "usage: faultline har <CAPTURE.har> [--console <CONSOLE.json|log>] [--redact] [--format text|md|json]"
+        );
         return 2;
     };
     let raw = match fs::read_to_string(&path) {
@@ -374,7 +392,17 @@ fn cmd_har(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let rep = match analyze_har(&raw, redact) {
+    let console_raw = match console_file {
+        Some(ref cp) => match fs::read_to_string(cp) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("failed to read console file {}: {}", cp, e);
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let rep = match analyze_har_with_console(&raw, console_raw.as_deref(), redact) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("har parse error: {}", e);

@@ -1,4 +1,4 @@
-//! 18 built-in deterministic verification tests and 20,000-line benchmark suite.
+//! 22 built-in deterministic verification tests and 20,000-line benchmark suite.
 
 use std::time::Instant;
 
@@ -8,16 +8,16 @@ use crate::causal::{
 };
 use crate::diff::diff_logs;
 use crate::drain::DrainTree;
-use crate::har::analyze_har;
+use crate::har::{analyze_har, analyze_har_with_console};
 use crate::json::parse_json;
 use crate::mcp::handle_mcp_request;
-use crate::parse::{parse_logs, strip_ansi, LogLevel};
+use crate::parse::{parse_logs, parse_logs_bytes, strip_ansi, LogLevel};
 use crate::redact::scrub_secrets;
 
 type TestCase = (&'static str, fn() -> Result<(), String>);
 
 pub fn run_selftest() -> Result<usize, String> {
-    let tests: [TestCase; 18] = [
+    let tests: [TestCase; 22] = [
         ("01_ansi_strip", t01_ansi_strip),
         ("02_jsonl_parse", t02_jsonl_parse),
         ("03_logfmt_parse", t03_logfmt_parse),
@@ -54,6 +54,22 @@ pub fn run_selftest() -> Result<usize, String> {
         ("16_sarif_and_json_outputs", t16_sarif_and_json_outputs),
         ("17_budget_truncation", t17_budget_truncation),
         ("18_mcp_jsonrpc_roundtrip", t18_mcp_jsonrpc_roundtrip),
+        (
+            "19_systemd_journal_export_text",
+            t19_systemd_journal_export_text,
+        ),
+        (
+            "20_systemd_journal_binary_field",
+            t20_systemd_journal_binary_field,
+        ),
+        (
+            "21_systemd_journal_json_stream",
+            t21_systemd_journal_json_stream,
+        ),
+        (
+            "22_har_console_error_correlation",
+            t22_har_console_error_correlation,
+        ),
     ];
 
     for (name, f) in tests {
@@ -441,6 +457,124 @@ fn t18_mcp_jsonrpc_roundtrip() -> Result<(), String> {
     check(
         call.contains("FIRST_DOMINO"),
         "MCP trace must find FIRST_DOMINO",
+    )
+}
+
+fn t19_systemd_journal_export_text() -> Result<(), String> {
+    let export = "__CURSOR=s=abc1;i=1\n\
+__REALTIME_TIMESTAMP=1766815201250000\n\
+_SYSTEMD_UNIT=postgres.service\n\
+PRIORITY=2\n\
+MESSAGE=FATAL: remaining connection slots are reserved\n\
+\n\
+__CURSOR=s=abc1;i=2\n\
+__REALTIME_TIMESTAMP=1766815202500000\n\
+SYSLOG_IDENTIFIER=api-worker\n\
+PRIORITY=3\n\
+MESSAGE=retrying upstream database connection failed\n\n";
+    let evs = parse_logs(export);
+    check(
+        evs.len() == 2,
+        &format!("expected 2 journal events, got {}", evs.len()),
+    )?;
+    check(
+        evs[0].service == "postgres.service",
+        "expected postgres.service",
+    )?;
+    check(
+        evs[0].level == LogLevel::Fatal,
+        "expected Fatal from PRIORITY=2",
+    )?;
+    check(
+        evs[0].ts_ms == Some(1_766_815_201_250),
+        "expected usec->ms conversion",
+    )?;
+    check(
+        evs[1].service == "api-worker",
+        "expected SYSLOG_IDENTIFIER fallback",
+    )?;
+    check(
+        evs[1].level == LogLevel::Error,
+        "expected Error from PRIORITY=3",
+    )
+}
+
+fn t20_systemd_journal_binary_field() -> Result<(), String> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"__REALTIME_TIMESTAMP=1766815205000000\n");
+    raw.extend_from_slice(b"_SYSTEMD_UNIT=worker.service\n");
+    raw.extend_from_slice(b"PRIORITY=3\n");
+    raw.extend_from_slice(b"MESSAGE\n");
+    let payload = b"panic: runtime error\n  at worker.go:42";
+    raw.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    raw.extend_from_slice(payload);
+    raw.extend_from_slice(b"\n\n");
+
+    let evs = parse_logs_bytes(&raw);
+    check(
+        evs.len() == 1,
+        &format!("expected 1 binary journal event, got {}", evs.len()),
+    )?;
+    check(
+        evs[0].service == "worker.service",
+        "expected worker.service",
+    )?;
+    check(
+        evs[0].message == "panic: runtime error",
+        "expected first line of binary MESSAGE",
+    )?;
+    check(
+        evs[0].stack_lines.len() == 1,
+        "expected second line preserved in stack_lines",
+    )
+}
+
+fn t21_systemd_journal_json_stream() -> Result<(), String> {
+    let line = r#"{"__REALTIME_TIMESTAMP":"1766815209000000","PRIORITY":"3","_SYSTEMD_UNIT":"nginx.service","MESSAGE":[117,112,115,116,114,101,97,109,32,53,48,50]}"#;
+    let evs = parse_logs(line);
+    check(evs.len() == 1, "expected 1 journal json event")?;
+    check(evs[0].service == "nginx.service", "expected nginx.service")?;
+    check(
+        evs[0].level == LogLevel::Error,
+        "expected Error from PRIORITY 3",
+    )?;
+    check(
+        evs[0].message == "upstream 502",
+        "expected decoded byte-array MESSAGE",
+    )
+}
+
+fn t22_har_console_error_correlation() -> Result<(), String> {
+    let har = r#"{
+      "log": {
+        "entries": [
+          {
+            "startedDateTime": "2026-12-27T06:00:01.000Z",
+            "time": 120.0,
+            "request": { "method": "POST", "url": "https://api.example.com/v1/checkout", "headers": [] },
+            "response": { "status": 502, "headers": [], "content": { "size": 64, "mimeType": "application/json" } },
+            "timings": { "wait": 110.0, "blocked": 5.0 }
+          }
+        ]
+      }
+    }"#;
+    let console = r#"[
+      {
+        "timestamp": "2026-12-27T06:00:01.280Z",
+        "level": "error",
+        "text": "Uncaught TypeError: Cannot read properties of undefined (reading 'orderId')",
+        "url": "https://api.example.com/v1/checkout"
+      }
+    ]"#;
+    let rep = analyze_har_with_console(har, Some(console), true)?;
+    let has_corr = rep.findings.iter().any(|f| {
+        f.rule_id == "HAR-CONSOLE-CORR"
+            && f.severity == "CRITICAL"
+            && f.detail.contains("TypeError")
+    });
+    check(
+        has_corr,
+        "expected CRITICAL HAR-CONSOLE-CORR linking 502 response to TypeError",
     )
 }
 
