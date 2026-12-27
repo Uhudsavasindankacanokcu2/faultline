@@ -1,0 +1,6 @@
+- id: faultline-har-secrets
+  name: faultline HAR secret and error check
+  entry: faultline har
+  language: system
+  files: '\.har$'
+  pass_filenames: true

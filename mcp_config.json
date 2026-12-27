@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "faultline": {
+      "command": "faultline",
+      "args": ["mcp"]
+    }
+  }
+}

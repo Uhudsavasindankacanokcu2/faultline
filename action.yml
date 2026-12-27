@@ -1,0 +1,30 @@
+name: "faultline incident root-cause check"
+description: "Run faultline on CI logs, OTLP traces, or HAR captures to isolate first-domino failures"
+inputs:
+  file:
+    description: "Log, OTLP JSON, or HAR file to inspect"
+    required: true
+  command:
+    description: "faultline subcommand: trace, har, or templates"
+    required: false
+    default: "trace"
+  format:
+    description: "Output format: text, md, json, sarif"
+    required: false
+    default: "md"
+  redact:
+    description: "Redact bearer tokens, JWTs, API keys, and emails"
+    required: false
+    default: "true"
+runs:
+  using: "composite"
+  steps:
+    - name: Build faultline
+      shell: bash
+      run: cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml"
+    - name: Run faultline
+      shell: bash
+      run: |
+        REDACT_FLAG=""
+        if [ "${{ inputs.redact }}" = "true" ]; then REDACT_FLAG="--redact"; fi
+        "${{ github.action_path }}/target/release/faultline" "${{ inputs.command }}" "${{ inputs.file }}" --format "${{ inputs.format }}" $REDACT_FLAG
