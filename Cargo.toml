@@ -1,0 +1,18 @@
+[package]
+name = "faultline"
+version = "1.0.0"
+edition = "2021"
+description = "Drain-tree log template miner, pass-vs-fail structural log differ, OTLP/HAR waterfall analyzer, and first-domino crash localizer"
+license = "MIT"
+repository = "https://github.com/Uhudsavasindankacanokcu2/faultline"
+readme = "README.md"
+keywords = ["logs", "drain", "debugging", "opentelemetry", "har"]
+categories = ["command-line-utilities", "development-tools::debugging"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
